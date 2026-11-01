@@ -20,6 +20,7 @@ export default defineConfig({
     developmentIndicator: 'overlay',
   },
   webExt: {
+    disabled: true,
     chromiumArgs: [
       '--user-data-dir=./.wxt/chrome-data',
       '--disable-features=DisableLoadExtensionCommandLineSwitch',

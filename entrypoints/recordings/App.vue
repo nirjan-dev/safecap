@@ -1,12 +1,14 @@
 <script lang="ts" setup>
+import type { SummaryProgress } from '@/src/utils/aiTranscriber'
 import type { Recording as StorageRecording } from '@/src/utils/storage'
 import type { RecordingTranscript } from '@/src/utils/transcriptStorage'
 import { Icon } from '@iconify/vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import AiModelSetup from '@/components/AiModelSetup.vue'
 import TranscriptPanel from '@/components/TranscriptPanel.vue'
-import { checkAvailability, downloadAiModel } from '@/src/utils/aiTranscriber'
+import { generateRecordingInsights } from '@/src/utils/aiTranscriber'
 import { deleteRecording as deleteRecordingFromStorage, getRecordingWithBlob, recordingsStorage } from '@/src/utils/storage'
-import { deleteTranscript as deleteTranscriptFile, getTranscript, hasTranscriptFile } from '@/src/utils/transcriptStorage'
+import { deleteTranscript as deleteTranscriptFile, getTranscript, hasTranscriptFile, saveTranscript } from '@/src/utils/transcriptStorage'
 
 type Recording = Omit<StorageRecording, 'blob'>
 type RecordingWithBlob = Recording & { blob: Blob }
@@ -22,9 +24,9 @@ const errorMessage = ref<string | null>(null)
 const showTranscriptPanel = ref(false)
 const transcript = ref<RecordingTranscript | null>(null)
 const aiAvailable = ref(false)
-const aiDownloadable = ref(false)
-const aiDownloading = ref(false)
-const aiDownloadProgress = ref(0)
+const generatingSummaryId = ref<string | null>(null)
+const summaryResultId = ref<string | null>(null)
+const summaryProgress = ref<SummaryProgress>({ status: 'idle', progress: 0 })
 const transcriptLoading = ref(false)
 const searchQuery = ref('')
 const currentPage = ref(1)
@@ -409,43 +411,47 @@ onBeforeUnmount(() => {
   }
 })
 
-async function handleDownloadAiModel() {
-  aiDownloading.value = true
-  aiDownloadProgress.value = 0
-
+async function generateSelectedSummary() {
+  const source = transcript.value
+  if (!source || source.summary || generatingSummaryId.value)
+    return
+  const text = source.segments.map(segment => segment.text).join(' ')
+  if (!text.trim())
+    return
+  const id = source.recordingId
+  generatingSummaryId.value = id
+  summaryResultId.value = id
+  summaryProgress.value = { status: 'checking', progress: 0 }
   try {
-    const interval = setInterval(() => {
-      if (aiDownloadProgress.value < 90) {
-        aiDownloadProgress.value += 10
+    const result = await generateRecordingInsights(source.segments, text, (value) => {
+      summaryProgress.value = value
+    })
+    if (!result.summary.trim()) {
+      if (summaryProgress.value.status !== 'unavailable') {
+        summaryProgress.value = { status: 'unavailable', progress: 0, error: 'Chrome did not return a summary. Your transcript is saved; try again.' }
       }
-    }, 500)
-
-    const success = await downloadAiModel()
-
-    clearInterval(interval)
-    aiDownloadProgress.value = 100
-
-    if (success) {
-      aiAvailable.value = true
-      aiDownloadable.value = false
+      return
     }
+    // Do not recreate a transcript deleted or replaced while generation ran.
+    const saved = await getTranscript(id)
+    if (!saved || saved.generatedAt !== source.generatedAt || saved.summary)
+      return
+    const updated = { ...saved, summary: result.summary, chapters: result.chapters }
+    await saveTranscript(id, updated)
+    if (transcript.value?.recordingId === id && transcript.value.generatedAt === source.generatedAt)
+      transcript.value = updated
   }
-  catch (err) {
-    console.error('Failed to download AI model:', err)
+  catch (cause) {
+    summaryProgress.value = { status: 'unavailable', progress: 0, error: cause instanceof Error ? cause.message : String(cause) }
   }
   finally {
-    aiDownloading.value = false
-    aiDownloadProgress.value = 0
+    generatingSummaryId.value = null
   }
 }
 
 onMounted(async () => {
   await loadRecordings()
   await openRequestedRecording()
-
-  const availability = await checkAvailability()
-  aiAvailable.value = availability.available
-  aiDownloadable.value = availability.downloadable ?? false
 
   browser.storage.onChanged.addListener(handleStorageChange)
 })
@@ -454,25 +460,7 @@ onMounted(async () => {
 <template>
   <div class="min-h-screen bg-base-200 p-6">
     <div class="max-w-5xl mx-auto">
-      <div v-if="aiDownloadable" class="alert mb-4 bg-gradient-to-r from-primary/20 to-secondary/20 border border-primary/30">
-        <Icon icon="lucide:sparkles" class="w-5 h-5 text-primary" />
-        <div class="flex-1">
-          <span class="font-medium">AI features require a one-time 22GB model download.</span>
-        </div>
-        <button
-          class="btn btn-primary btn-sm"
-          :disabled="aiDownloading"
-          @click="handleDownloadAiModel"
-        >
-          <span v-if="aiDownloading" class="loading loading-spinner loading-xs" />
-          {{ aiDownloading ? `Downloading ${aiDownloadProgress}%...` : 'Enable AI Features' }}
-        </button>
-      </div>
-
-      <div v-else-if="aiAvailable" class="alert mb-4 bg-success/20 border border-success/30">
-        <Icon icon="lucide:sparkles" class="w-5 h-5 text-success" />
-        <span>AI features are enabled on this device.</span>
-      </div>
+      <AiModelSetup class="mb-4" @ready="aiAvailable = $event" />
 
       <div class="flex items-center justify-between mb-8">
         <h1 class="text-3xl font-bold">
@@ -525,7 +513,7 @@ onMounted(async () => {
           No recordings yet
         </p>
         <p class="text-sm text-base-content/50 mt-2 max-w-sm mx-auto">
-          Click "Record Demo" in the extension popup to create your first recording.
+          Open SafeCap from the extension toolbar, choose a recording mode in the side panel, and select Start recording.
         </p>
       </div>
 
@@ -760,7 +748,7 @@ onMounted(async () => {
                 </button>
               </div>
               <div v-else-if="transcript" class="text-xs text-base-content/50">
-                Chapters will appear here after AI processing finishes.
+                Prepare local AI, then generate a summary from the transcript to add chapters.
               </div>
             </div>
           </div>
@@ -768,6 +756,25 @@ onMounted(async () => {
             v-if="showTranscriptPanel && transcript"
             class="w-full lg:w-80 lg:flex-shrink-0 bg-base-300 rounded-lg p-3 overflow-hidden flex flex-col max-h-[50vh] lg:max-h-[70vh]"
           >
+            <div v-if="!transcript.summary && transcript.segments.length" class="mb-3 space-y-2">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm w-full"
+                :disabled="!aiAvailable || generatingSummaryId !== null"
+                @click="generateSelectedSummary"
+              >
+                {{ generatingSummaryId === transcript.recordingId ? 'Generating summary…' : summaryResultId === transcript.recordingId && summaryProgress.status === 'unavailable' ? 'Retry summary' : 'Generate summary' }}
+              </button>
+              <p v-if="!aiAvailable" class="text-sm text-base-content/70">
+                Prepare AI in the library setup card first. Close this player to access setup.
+              </p>
+              <p v-if="generatingSummaryId === transcript.recordingId" class="text-sm text-base-content/70" role="status">
+                {{ summaryProgress.message || 'Generating local summary…' }} {{ summaryProgress.progress }}%
+              </p>
+              <p v-else-if="summaryResultId === transcript.recordingId && summaryProgress.status === 'unavailable'" class="text-sm text-error break-words" role="alert">
+                {{ summaryProgress.error }}
+              </p>
+            </div>
             <TranscriptPanel
               :transcript="transcript"
               :video-ref="videoRef ?? undefined"

@@ -23,6 +23,17 @@ interface SummarizerOptions {
   preference?: 'auto' | 'speed' | 'capability'
 }
 
+// Match the English Web Speech transcript and the language of the shared prompts.
+export const SUMMARIZER_DEFAULT_OPTIONS = {
+  type: 'key-points',
+  format: 'markdown',
+  length: 'medium',
+  preference: 'auto',
+  expectedInputLanguages: ['en'],
+  expectedContextLanguages: ['en'],
+  outputLanguage: 'en',
+} as const
+
 /**
  * Chrome Built-in AI Summarizer backend.
  * Uses the browser's native Summarizer API (Gemini Nano).
@@ -38,8 +49,11 @@ export class ChromeSummarizerBackend implements SummarizerBackend {
     }
 
     try {
-      const availability = await (globalThis as any).Summarizer.availability()
-      return availability !== 'unavailable'
+      const availability = await Summarizer.availability({
+        ...SUMMARIZER_DEFAULT_OPTIONS,
+        ...this.options,
+      })
+      return availability === 'available'
     }
     catch {
       return false
@@ -47,10 +61,11 @@ export class ChromeSummarizerBackend implements SummarizerBackend {
   }
 
   async summarize(text: string, context?: string): Promise<string> {
-    const summarizer = await (globalThis as any).Summarizer.create({
-      type: 'key-points',
-      format: 'markdown',
-      length: 'medium',
+    if (!await this.isAvailable()) {
+      throw new Error('Prepare AI from setup first, then retry from a user click. Your recording and transcript are saved.')
+    }
+    const summarizer = await Summarizer.create({
+      ...SUMMARIZER_DEFAULT_OPTIONS,
       ...this.options,
     })
 

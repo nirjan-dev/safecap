@@ -1,4 +1,4 @@
-import { storage } from '#imports'
+import { storage } from 'wxt/utils/storage'
 import { deleteRecordingBlob as deleteRecordingBlobFromDb, getRecordingBlob as getRecordingBlobFromDb } from './storageBackend'
 import { deleteTranscript as deleteTranscriptFromStorage } from './transcriptStorage'
 

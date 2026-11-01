@@ -1,7 +1,7 @@
 import type { Chapter, TranscriptSegment } from './transcriptStorage'
-import { ChromeSummarizerBackend, summarizeLongText } from './summarizerBackend'
+import { ChromeSummarizerBackend, summarizeLongText, SUMMARIZER_DEFAULT_OPTIONS } from './summarizerBackend'
 
-export type SummaryStatus = 'idle' | 'checking' | 'downloading' | 'ready' | 'summarizing' | 'unavailable'
+export type SummaryStatus = 'idle' | 'checking' | 'ready' | 'summarizing' | 'unavailable'
 
 export interface SummaryProgress {
   status: SummaryStatus
@@ -14,6 +14,7 @@ export interface AvailabilityResult {
   available: boolean
   downloadable?: boolean
   reason?: string
+  availability?: 'available' | 'downloadable' | 'downloading' | 'unavailable'
 }
 
 export interface RecordingInsights {
@@ -40,23 +41,23 @@ function isSummarizerSupported(): boolean {
 
 export async function checkAvailability(): Promise<AvailabilityResult> {
   if (!isSummarizerSupported()) {
-    return { available: false, reason: 'Summarizer API not supported in this browser' }
+    return { available: false, availability: 'unavailable', reason: 'This browser does not expose Chrome’s built-in Summarizer API. Use a supported desktop Chrome browser and check the device requirements.' }
   }
 
   try {
-    const availability = await Summarizer.availability()
+    const availability = await Summarizer.availability(SUMMARIZER_DEFAULT_OPTIONS)
 
     switch (availability) {
       case 'available':
-        return { available: true, downloadable: false }
+        return { available: true, downloadable: false, availability }
       case 'downloadable':
-        return { available: false, downloadable: true }
+        return { available: false, downloadable: true, availability }
       case 'downloading':
-        return { available: false, downloadable: true }
+        return { available: false, downloadable: true, availability, reason: 'Chrome is downloading the model. Choose Prepare AI to wait for readiness.' }
       case 'unavailable':
-        return { available: false, reason: 'Summarizer is not available on this device' }
+        return { available: false, availability, reason: 'Chrome cannot run local summaries on this device right now. Check supported hardware, free disk space, network, and Chrome settings.' }
       default:
-        return { available: false, reason: 'Unknown availability status' }
+        return { available: false, reason: 'Chrome returned an unknown AI availability status. Recheck or update Chrome.' }
     }
   }
   catch (e) {
@@ -64,64 +65,76 @@ export async function checkAvailability(): Promise<AvailabilityResult> {
   }
 }
 
-export async function downloadAiModel(): Promise<boolean> {
+/**
+ * Call directly from a click handler: create must run before any await.
+ * Aborting stops this caller waiting, not Chrome's browser-managed download.
+ */
+export async function downloadAiModel(
+  onProgress?: (progress: number) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException('Stopped waiting for AI preparation.', 'AbortError')
+  }
   if (!isSummarizerSupported()) {
-    return false
+    throw new Error('Chrome’s built-in Summarizer API is not supported in this browser.')
   }
 
+  // Do not add an availability await here: it would lose the click's activation.
+  const creation = Summarizer.create({
+    ...SUMMARIZER_DEFAULT_OPTIONS,
+    monitor(m) {
+      m.addEventListener('downloadprogress', (event: Event) => {
+        if (!('loaded' in event) || typeof event.loaded !== 'number')
+          return
+        const loaded = event.loaded
+        if (!signal?.aborted && Number.isFinite(loaded)) {
+          onProgress?.(Math.min(99, Math.max(0, Math.round(loaded * 100))))
+        }
+      })
+    },
+  })
+  // This continuation also destroys a session that arrives after cancellation.
+  const preparation = creation.then((session) => {
+    try {
+      if (!signal?.aborted)
+        onProgress?.(100)
+    }
+    finally {
+      session.destroy()
+    }
+  })
+
+  let abortListener: (() => void) | undefined
   try {
-    await Summarizer.create({
-      type: 'key-points',
-      format: 'markdown',
-      length: 'medium',
-    })
-    return true
+    if (!signal) {
+      await preparation
+      return
+    }
+    const { promise: aborted, reject } = Promise.withResolvers<never>()
+    abortListener = () => reject(new DOMException('Stopped waiting for AI preparation. Chrome may continue downloading.', 'AbortError'))
+    signal.addEventListener('abort', abortListener, { once: true })
+    if (signal.aborted)
+      abortListener()
+    await Promise.race([preparation, aborted])
   }
-  catch {
-    return false
+  finally {
+    if (abortListener)
+      signal?.removeEventListener('abort', abortListener)
   }
 }
 
 async function ensureSummarizerReady(onProgress?: (progress: SummaryProgress) => void): Promise<boolean> {
-  const backend = new ChromeSummarizerBackend()
-
   onProgress?.({ status: 'checking', progress: 0 })
-
-  const isAvailable = await backend.isAvailable()
-  if (!isAvailable) {
-    onProgress?.({ status: 'unavailable', progress: 0, error: 'Summarizer is not available on this device' })
-    return false
-  }
-
-  try {
-    const availability = await (globalThis as any).Summarizer.availability()
-
-    if (availability === 'downloadable' || availability === 'downloading') {
-      onProgress?.({ status: 'downloading', progress: 0 })
-
-      const summarizer = await (globalThis as any).Summarizer.create({
-        type: 'key-points',
-        format: 'markdown',
-        length: 'medium',
-        monitor(m: any) {
-          m.addEventListener('downloadprogress', (e: Event) => {
-            const progressEvent = e as unknown as { loaded: number }
-            const progress = Math.round(progressEvent.loaded * 100)
-            onProgress?.({ status: 'downloading', progress })
-          })
-        },
-      })
-
-      summarizer.destroy?.()
-    }
-
+  const result = await checkAvailability()
+  if (result.available)
     return true
-  }
-  catch (e) {
-    console.error('Failed to prepare summarizer:', e)
-    onProgress?.({ status: 'unavailable', progress: 0, error: String(e) })
-    return false
-  }
+  onProgress?.({
+    status: 'unavailable',
+    progress: 0,
+    error: `${result.reason ? `${result.reason} ` : ''}Prepare AI from setup first, then retry from a user click. Your recording and transcript are saved.`,
+  })
+  return false
 }
 
 function buildChapterDrafts(segments: TranscriptSegment[]): ChapterDraft[] {
@@ -255,14 +268,12 @@ async function generateChapters(
     type: 'headline',
     format: 'plain-text',
     length: 'short',
-    preference: 'speed',
     sharedContext: 'Create concise chapter titles for transcripts from browser screen recordings.',
   })
   const summaryBackend = new ChromeSummarizerBackend({
     type: 'tldr',
     format: 'plain-text',
     length: 'medium',
-    preference: 'capability',
     sharedContext: 'Summarize one chapter from a browser screen recording transcript.',
   })
 
@@ -372,7 +383,6 @@ export async function generateRecordingInsights(
       type: 'key-points',
       format: 'markdown',
       length: 'medium',
-      preference: 'capability',
       sharedContext: 'Summarize chapter summaries from a SafeCap browser recording.',
     })
     const summary = await summarizeLongText(summarySource, summaryBackend, (p) => {

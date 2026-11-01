@@ -2,7 +2,9 @@
 import type { SummaryProgress } from '@/src/utils/aiTranscriber'
 import type { RecordingTranscript, TranscriptSegment } from '@/src/utils/transcriptStorage'
 import { Icon } from '@iconify/vue'
+import AiModelSetup from '@/components/AiModelSetup.vue'
 import { generateRecordingInsights } from '@/src/utils/aiTranscriber'
+import { requestMicrophoneStream as acquireMicrophoneStream, getMicrophoneEnabled, getMicrophoneErrorMessage, openMicrophoneSetup, setMicrophoneEnabled } from '@/src/utils/microphone'
 import { renderSummaryToHtml } from '@/src/utils/renderMarkdown'
 import { getTranscript, saveTranscript } from '@/src/utils/transcriptStorage'
 
@@ -10,11 +12,6 @@ const SpeechRecognition = (window as any).SpeechRecognition || (window as any).w
 const LOG_PREFIX = '[SafeCap sidepanel]'
 const SPEECH_RECOGNITION_RESTART_DELAY_MS = 250
 const MAX_SPEECH_RECOGNITION_START_FAILURES = 3
-const MIC_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-}
 
 type RecordingMode = 'audio' | 'video' | 'both'
 type RecordingState = 'idle' | 'recording' | 'paused' | 'processing'
@@ -36,25 +33,51 @@ const showPreview = ref(false)
 const previewUrl = ref<string | null>(null)
 const summaryProgress = ref<SummaryProgress>({ status: 'idle', progress: 0 })
 const recordingSummary = ref('')
+const aiReady = ref(false)
+const aiStatus = ref<{ phase: 'checking' | 'ready' | 'preparing' | 'downloadable' | 'unavailable', progress: number | null, stalled: boolean }>({
+  phase: 'checking',
+  progress: null,
+  stalled: false,
+})
+const aiStatusText = computed(() => {
+  const recording = state.value === 'recording' || state.value === 'paused'
+  if (aiStatus.value.phase === 'preparing') {
+    if (aiStatus.value.stalled) {
+      return recording
+        ? 'AI preparation needs attention, but recording continues normally. See Troubleshoot in the AI card.'
+        : 'AI preparation needs attention. Recording is unaffected; see Troubleshoot in the AI card.'
+    }
+    const progress = aiStatus.value.progress === null ? '' : ` ${aiStatus.value.progress}%`
+    return recording
+      ? `AI model preparing${progress}. Recording continues normally.`
+      : `AI model preparing${progress}. You can start recording now.`
+  }
+  if (aiStatus.value.phase === 'ready')
+    return recording ? 'AI summaries ready. Recording continues normally.' : 'AI summaries ready. You can start recording.'
+  if (aiStatus.value.phase === 'downloadable')
+    return recording ? 'AI is optional and not prepared. Recording continues normally.' : 'AI is optional and not prepared. You can start recording now.'
+  if (aiStatus.value.phase === 'checking')
+    return 'Checking AI availability. Recording works either way.'
+  return 'Local AI is unavailable on this device. Recording still works.'
+})
+const showAiStatusBar = computed(() =>
+  state.value === 'recording' || state.value === 'paused',
+)
+const micSetupOpened = ref(false)
+let microphonePermission: PermissionStatus | null = null
 
 const micStatusText = computed(() => {
-  if (isRequestingMic.value) {
-    return 'Requesting microphone permission...'
-  }
-
-  if (micEnabled.value) {
-    return 'Mic will be included in audio and screen recordings.'
-  }
-
-  if (micPermissionState.value === 'granted') {
-    return 'Mic permission is granted, but mic is off for new recordings.'
-  }
-
-  if (micPermissionState.value === 'denied') {
-    return 'Microphone is blocked in Chrome settings.'
-  }
-
-  return micErrorText.value || 'Enable mic before screen recording to capture your voice.'
+  if (isRequestingMic.value)
+    return 'Opening microphone setup…'
+  if (micErrorText.value)
+    return micErrorText.value
+  if (micEnabled.value)
+    return 'Your voice will be included. Turn off anytime before recording.'
+  if (micPermissionState.value === 'denied')
+    return 'Microphone access is blocked. Open setup for help enabling it.'
+  if (micSetupOpened.value)
+    return 'Finish setup in the tab we opened, then return here.'
+  return 'Add your voice. Chrome will ask for access in a separate tab.'
 })
 
 let mediaRecorder: MediaRecorder | null = null
@@ -319,54 +342,49 @@ function updateTabInfoFromCaptureStream(stream: MediaStream) {
   }
 }
 
-function getMicrophoneErrorMessage(error: unknown): string {
-  const errorName = error instanceof Error ? error.name : ''
-
-  switch (errorName) {
-    case 'NotAllowedError':
-      return 'Microphone permission was dismissed or blocked.'
-    case 'NotFoundError':
-      return 'No microphone was found.'
-    case 'NotReadableError':
-      return 'Microphone is already in use by another app.'
-    case 'OverconstrainedError':
-      return 'Microphone constraints could not be satisfied.'
-    default:
-      return errorName ? `Microphone unavailable: ${errorName}` : 'Microphone unavailable.'
-  }
-}
-
-async function checkMicPermission(enableWhenGranted = true): Promise<void> {
+async function checkMicPermission(): Promise<void> {
   try {
-    const status = await navigator.permissions.query({ name: 'microphone' as PermissionName })
-    micPermissionState.value = status.state
-
-    if (status.state === 'granted' && enableWhenGranted) {
-      micEnabled.value = true
-      micErrorText.value = ''
-    }
-    else if (status.state !== 'granted') {
-      micEnabled.value = false
-    }
-
-    status.onchange = () => {
-      micPermissionState.value = status.state
-      logDebug('recording', 'microphone permission state changed', { state: status.state })
-
-      if (status.state !== 'granted') {
-        micEnabled.value = false
-        hasMic.value = false
+    if (!microphonePermission) {
+      microphonePermission = await navigator.permissions.query({ name: 'microphone' as PermissionName })
+      microphonePermission.onchange = () => {
+        void refreshMicrophoneState()
       }
     }
-
-    logDebug('recording', 'microphone permission checked', {
-      state: status.state,
-      micEnabled: micEnabled.value,
-    })
+    micPermissionState.value = microphonePermission.state
+    if (microphonePermission.state !== 'granted') {
+      micEnabled.value = false
+      if (microphonePermission.state === 'denied')
+        await setMicrophoneEnabled(false)
+    }
   }
   catch (error) {
     logDebug('recording', 'microphone permission query failed', error)
   }
+}
+
+async function refreshMicrophoneState(): Promise<void> {
+  try {
+    micEnabled.value = await getMicrophoneEnabled()
+    await checkMicPermission()
+    if (micEnabled.value) {
+      micErrorText.value = ''
+      micSetupOpened.value = false
+    }
+  }
+  catch (error) {
+    micErrorText.value = `Could not restore microphone settings: ${error}`
+  }
+}
+
+function handleMicrophoneStorageChange(changes: Record<string, { newValue?: unknown }>, area: string): void {
+  if (area === 'local' && 'micEnabled' in changes) {
+    void refreshMicrophoneState()
+  }
+}
+
+function handleVisibilityChange(): void {
+  if (document.visibilityState === 'visible')
+    void refreshMicrophoneState()
 }
 
 async function requestMicrophoneStream(reason: string): Promise<MediaStream | null> {
@@ -375,9 +393,7 @@ async function requestMicrophoneStream(reason: string): Promise<MediaStream | nu
   try {
     logDebug('recording', 'requesting microphone stream', { reason })
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: MIC_AUDIO_CONSTRAINTS,
-    })
+    const stream = await acquireMicrophoneStream()
 
     hasMic.value = true
     micPermissionState.value = 'granted'
@@ -390,7 +406,8 @@ async function requestMicrophoneStream(reason: string): Promise<MediaStream | nu
   catch (error) {
     micEnabled.value = false
     micErrorText.value = getMicrophoneErrorMessage(error)
-    await checkMicPermission(false)
+    await setMicrophoneEnabled(false)
+    await checkMicPermission()
     console.log('Mic getUserMedia failed:', error)
     logDebug('recording', 'microphone stream unavailable', {
       reason,
@@ -401,41 +418,50 @@ async function requestMicrophoneStream(reason: string): Promise<MediaStream | nu
   }
 }
 
-async function enableMicrophone() {
-  if (isRequestingMic.value) {
+async function enableMicrophone(): Promise<void> {
+  if (isRequestingMic.value)
     return
-  }
 
   isRequestingMic.value = true
   micErrorText.value = ''
-
+  statusText.value = ''
   try {
-    const stream = await requestMicrophoneStream('manual enable')
-    if (!stream) {
-      statusText.value = micErrorText.value
-      return
+    if (micPermissionState.value === 'granted') {
+      const stream = await requestMicrophoneStream('manual enable')
+      if (!stream)
+        return
+      stream.getTracks().forEach(track => track.stop())
+      await setMicrophoneEnabled(true)
+      micEnabled.value = true
     }
-
-    stream.getTracks().forEach(track => track.stop())
-    micEnabled.value = true
-    statusText.value = 'Microphone enabled'
-    logDebug('recording', 'microphone enabled for future recordings')
+    else {
+      await openMicrophoneSetup()
+      micSetupOpened.value = true
+    }
+  }
+  catch (error) {
+    micErrorText.value = `Could not enable microphone: ${error}`
   }
   finally {
     isRequestingMic.value = false
   }
 }
 
-function disableMicrophone() {
-  micEnabled.value = false
-  hasMic.value = false
-  statusText.value = 'Microphone disabled'
-  logDebug('recording', 'microphone disabled for future recordings')
+async function disableMicrophone(): Promise<void> {
+  try {
+    await setMicrophoneEnabled(false)
+    micEnabled.value = false
+    hasMic.value = false
+    micErrorText.value = ''
+  }
+  catch (error) {
+    micErrorText.value = `Could not save microphone setting: ${error}`
+  }
 }
 
 async function toggleMicrophone() {
   if (micEnabled.value) {
-    disableMicrophone()
+    await disableMicrophone()
     return
   }
 
@@ -774,6 +800,11 @@ function initSpeechRecognition(audioTrack: MediaStreamTrack | null) {
 }
 
 async function startRecording() {
+  if ((mode.value === 'audio' && !micEnabled.value) || (mode.value !== 'video' && micEnabled.value && micPermissionState.value !== 'granted')) {
+    await enableMicrophone()
+    return
+  }
+
   try {
     logDebug('recording', 'start requested', { mode: mode.value })
 
@@ -1145,27 +1176,11 @@ async function generateSummaryInBackground(
   })
 
   try {
-    if (!('Summarizer' in globalThis)) {
-      summaryProgress.value = { status: 'unavailable', progress: 0, error: 'Summarizer API not available' }
-      logDebug('summary', 'summarizer API not available', { recordingId })
-
-      return
-    }
-
-    const availability = await (globalThis as any).Summarizer.availability()
-    logDebug('summary', 'summarizer availability result', {
-      recordingId,
-      availability,
-    })
-
-    if (availability === 'unavailable') {
-      summaryProgress.value = { status: 'unavailable', progress: 0, error: 'Summarizer not available on this device' }
-      logDebug('summary', 'summarizer unavailable on this device', { recordingId })
-
-      return
-    }
+    // Preparation is an explicit user action, never a surprise download after saving.
 
     const { summary, chapters } = await generateRecordingInsights(transcriptSegments, transcriptText, (p) => {
+      if (recordingId !== currentRecordingId)
+        return
       summaryProgress.value = p
       logDebug('summary', 'summary progress update', {
         recordingId,
@@ -1175,21 +1190,22 @@ async function generateSummaryInBackground(
         error: p.error,
       })
 
-      if (p.status === 'downloading') {
-        statusText.value = `Downloading AI model... ${p.progress}%`
-      }
-      else if (p.status === 'summarizing') {
+      if (p.status === 'summarizing') {
         statusText.value = p.message || 'Generating summary...'
       }
       else if (p.status === 'unavailable') {
-        statusText.value = 'AI Summary unavailable'
+        statusText.value = 'Recording saved. AI summary not generated.'
       }
       else if (p.status === 'ready') {
         statusText.value = 'Recording saved with summary!'
       }
     })
 
-    recordingSummary.value = summary
+    if (!summary.trim())
+      return
+
+    if (recordingId === currentRecordingId)
+      recordingSummary.value = summary
     logDebug('summary', 'summary generated', {
       recordingId,
       summaryCharacters: summary.length,
@@ -1197,7 +1213,7 @@ async function generateSummaryInBackground(
     })
 
     const existingTranscript = await getTranscript(recordingId)
-    if (existingTranscript) {
+    if (existingTranscript && !existingTranscript.summary) {
       existingTranscript.summary = summary
       existingTranscript.chapters = chapters
       await saveTranscript(recordingId, existingTranscript)
@@ -1207,7 +1223,7 @@ async function generateSummaryInBackground(
       })
     }
     else {
-      logDebug('summary', 'summary was generated but transcript file was missing', { recordingId })
+      logDebug('summary', 'transcript missing or already has a summary; leaving it unchanged', { recordingId })
     }
   }
   catch (e) {
@@ -1216,7 +1232,21 @@ async function generateSummaryInBackground(
       recordingId,
       error: e,
     })
-    summaryProgress.value = { status: 'unavailable', progress: 0, error: String(e) }
+    if (recordingId === currentRecordingId)
+      summaryProgress.value = { status: 'unavailable', progress: 0, error: String(e) }
+  }
+}
+
+async function retrySummary(): Promise<void> {
+  const recordingId = currentRecordingId
+  try {
+    const transcript = await getTranscript(recordingId)
+    if (transcript && recordingId === currentRecordingId)
+      await generateSummaryInBackground(transcript.segments.map(segment => segment.text).join(' '), recordingId, transcript.segments)
+  }
+  catch (error) {
+    if (recordingId === currentRecordingId)
+      summaryProgress.value = { status: 'unavailable', progress: 0, error: String(error) }
   }
 }
 
@@ -1232,10 +1262,18 @@ function openRecordings(recordingId?: string) {
 
 onMounted(() => {
   getTabInfo()
-  checkMicPermission()
+  void refreshMicrophoneState()
+  browser.storage.onChanged.addListener(handleMicrophoneStorageChange)
+  window.addEventListener('focus', refreshMicrophoneState)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
 onUnmounted(() => {
+  browser.storage.onChanged.removeListener(handleMicrophoneStorageChange)
+  window.removeEventListener('focus', refreshMicrophoneState)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  if (microphonePermission)
+    microphonePermission.onchange = null
   logDebug('recording', 'sidepanel unmounted; cleaning up active resources')
   stopDurationTimer()
   stopSpeechRecognition('sidepanel unmounted', true)
@@ -1255,90 +1293,116 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex flex-col h-screen p-4 bg-base-200">
-    <div class="flex items-center justify-center mb-4 mt-2">
-      <h1 class="text-xl font-bold text-center">
-        SafeCap
-        <img src="/icon.svg" class="inline-block w-6 h-6 ml-1">
-      </h1>
+  <main class="studio bg-base-200">
+    <header class="studio-header">
+      <a class="brand" href="https://safecap.nirjan.net/" target="_blank" rel="noopener noreferrer" aria-label="SafeCap website">
+        <img src="/icon.svg" alt="" class="w-8 h-8">
+        <span>SafeCap<span class="brand-caption">Your browser recording studio</span></span>
+      </a>
+      <button class="btn btn-ghost btn-sm library-button" aria-label="Open recordings library" @click="openRecordings()">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z" /></svg>
+        Library
+      </button>
+    </header>
+
+    <div v-if="state === 'recording' || state === 'paused'" class="flex items-center gap-2 my-2 justify-center" role="status">
+      <span class="w-2 h-2 bg-error rounded-full" />
+      <span class="badge badge-error badge-sm">{{ state === 'paused' ? 'Paused' : 'Recording' }}</span>
     </div>
-    <div v-if="state === 'recording' || state === 'paused'" class="flex items-center gap-2 my-2 justify-center">
-      <span class="w-2 h-2 bg-error rounded-full animate-pulse" />
-      <span class="badge badge-error badge-sm">
-        {{ state === 'paused' ? 'Paused' : 'Recording' }}
-      </span>
+
+    <div v-if="showAiStatusBar" class="ai-status" role="status" aria-live="polite">
+      <span class="ai-status-dot" :class="{ 'is-busy': aiStatus.phase === 'preparing' && !aiStatus.stalled, 'is-ready': aiStatus.phase === 'ready', 'is-warning': aiStatus.stalled }" aria-hidden="true" />
+      <div class="ai-status-body">
+        <span class="ai-status-text">{{ aiStatusText }}</span>
+        <progress
+          v-if="aiStatus.phase === 'preparing'"
+          class="progress progress-primary ai-status-progress"
+          :value="aiStatus.progress ?? undefined"
+          max="100"
+          aria-label="AI model preparation progress"
+        />
+      </div>
     </div>
-    <p class="text-lg text-center">
-      Secure &#9679; Private &#9679; Local
-    </p>
-    <div v-if="state === 'idle' && !showPreview" class="flex flex-col items-center justify-center flex-1 gap-6">
-      <div class="text-center">
-        <p class="text-base-content/70 mb-4">
-          Choose recording mode and click start
+
+    <section v-if="state === 'idle' && !showPreview" class="recording-setup" aria-labelledby="recording-heading">
+      <div class="studio-intro">
+        <h1 id="recording-heading">
+          Ready to record.
+        </h1>
+      </div>
+      <fieldset class="capture-fieldset">
+        <legend class="section-label">
+          What would you like to record?
+        </legend>
+        <div class="capture-options">
+          <button type="button" class="capture-option" :class="{ selected: mode === 'both' }" :aria-pressed="mode === 'both'" @click="mode = 'both'">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="18" height="13" rx="2" /><path d="M8 21h8m-4-5v5m-4-11h2l2-3 2 6 2-3" /></svg>
+            <span>Screen + audio</span>
+          </button>
+          <button type="button" class="capture-option" :class="{ selected: mode === 'video' }" :aria-pressed="mode === 'video'" @click="mode = 'video'">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="18" height="13" rx="2" /><path d="M8 21h8m-4-5v5" /></svg>
+            <span>Screen</span>
+          </button>
+          <button type="button" class="capture-option" :class="{ selected: mode === 'audio' }" :aria-pressed="mode === 'audio'" @click="mode = 'audio'">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8" /></svg>
+            <span>Microphone</span>
+          </button>
+        </div>
+        <p class="capture-description">
+          {{ mode === 'audio' ? 'Voice recording with a live transcript. Microphone access required.' : mode === 'video' ? 'Screen video and shared tab audio, without a live transcript.' : 'Screen, shared tab audio, and your voice when the microphone is on.' }}
         </p>
-      </div>
+      </fieldset>
 
-      <div class="join">
-        <button
-          class="join-item btn btn-sm"
-          :class="mode === 'audio' ? 'btn-primary' : 'btn-ghost'"
-          @click="mode = 'audio'"
-        >
-          <Icon icon="lucide:mic" class="w-4 h-4" />
-          Audio
-        </button>
-        <button
-          class="join-item btn btn-sm"
-          :class="mode === 'video' ? 'btn-primary' : 'btn-ghost'"
-          @click="mode = 'video'"
-        >
-          <Icon icon="lucide:monitor" class="w-4 h-4" />
-          Video
-        </button>
-        <button
-          class="join-item btn btn-sm"
-          :class="mode === 'both' ? 'btn-primary' : 'btn-ghost'"
-          @click="mode = 'both'"
-        >
-          <Icon icon="lucide:video" class="w-4 h-4" />
-          Both
-        </button>
+      <div class="section-heading">
+        <h2 class="section-label">
+          Make it yours
+        </h2>
+        <span class="text-xs text-base-content/60">One-time setup · optional</span>
       </div>
-
-      <div v-if="mode !== 'video'" class="w-full max-w-xs text-center space-y-2">
-        <button
-          class="btn btn-outline btn-wide"
-          :class="{
-            'btn-success': micEnabled,
-            'btn-error': !micEnabled && micPermissionState === 'denied',
-          }"
-          :disabled="isRequestingMic"
-          @click="toggleMicrophone"
-        >
-          <span v-if="isRequestingMic" class="loading loading-spinner loading-sm" />
-          <Icon v-else :icon="micEnabled ? 'lucide:mic' : 'lucide:mic-off'" class="w-4 h-4" />
-          {{ isRequestingMic ? 'Requesting Mic...' : micEnabled ? 'Mic On' : 'Enable Mic' }}
-        </button>
-        <p class="text-xs text-base-content/60 leading-relaxed">
+      <section v-if="mode !== 'video'" class="mic-card" aria-labelledby="microphone-heading">
+        <div class="mic-card-heading">
+          <span class="setup-icon" :class="{ 'text-success': micEnabled }">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8" /></svg>
+          </span>
+          <h3 id="microphone-heading">
+            Microphone
+          </h3>
+          <span class="setup-badge" :class="{ 'text-success': micEnabled, 'text-warning': micPermissionState === 'denied' }">{{ micEnabled ? 'On' : micPermissionState === 'denied' ? 'Blocked' : 'Off' }}</span>
+        </div>
+        <p class="setup-description" :class="{ 'text-error': micErrorText }" :role="micErrorText ? 'alert' : 'status'">
           {{ micStatusText }}
         </p>
-      </div>
+        <button class="btn btn-sm" :class="micEnabled ? 'btn-ghost' : 'btn-outline'" :disabled="isRequestingMic" :aria-busy="isRequestingMic" @click="toggleMicrophone">
+          <span v-if="isRequestingMic" class="loading loading-spinner loading-xs" />
+          {{ isRequestingMic ? 'Opening setup…' : micEnabled ? 'Turn microphone off' : micSetupOpened ? 'Return to mic setup' : 'Enable microphone' }}
+          <span v-if="!micEnabled" aria-hidden="true">↗</span>
+        </button>
+      </section>
+    </section>
 
-      <button
-        class="btn btn-primary btn-wide"
-        @click="startRecording"
-      >
-        <Icon icon="lucide:circle" class="w-5 h-5" />
-        Start Recording
-      </button>
+    <!-- Keep setup mounted during recording so an optional model download can finish. -->
+    <AiModelSetup
+      v-show="state === 'idle' && (!showPreview || aiStatus.phase === 'preparing' || summaryProgress.status === 'unavailable')"
+      compact
+      @ready="aiReady = $event"
+      @status="aiStatus = $event"
+    />
 
-      <button
-        class="btn btn-ghost btn-sm"
-        @click="openRecordings()"
-      >
-        <Icon icon="lucide:folder-open" class="w-4 h-4" />
-        View All Recordings
+    <div v-if="state === 'idle' && !showPreview" class="recording-action">
+      <p v-if="statusText" role="status" class="text-sm text-warning">
+        {{ statusText }}
+      </p>
+      <button class="btn btn-primary start-button" :disabled="isRequestingMic" @click="startRecording">
+        <span class="record-dot" aria-hidden="true" />
+        {{ mode === 'audio' && !micEnabled ? 'Set up microphone' : 'Start recording' }}
       </button>
+      <p class="action-caption">
+        {{ mode === 'audio' ? 'Records your microphone only.' : 'You choose what to share in Chrome’s screen picker.' }}
+      </p>
+      <details v-if="mode !== 'video'" class="privacy-note">
+        <summary>About your privacy</summary>
+        <p>Recordings are saved on this device. AI summaries run locally. Live transcription uses Chrome’s speech recognition service, which may send audio to Google for processing and require an internet connection.</p>
+      </details>
     </div>
 
     <div v-else-if="state === 'processing'" class="flex flex-col items-center justify-center flex-1 gap-4">
@@ -1354,7 +1418,7 @@ onUnmounted(() => {
           {{ formatDuration(duration) }}
         </p>
         <p class="text-base-content/50 mt-1">
-          {{ mode === 'audio' ? 'Audio Recording' : mode === 'video' ? 'Video Recording' : 'Screen + Mic' }}
+          {{ mode === 'audio' ? 'Microphone recording' : mode === 'video' ? 'Screen recording' : micEnabled ? 'Screen + microphone' : 'Screen + tab audio' }}
         </p>
       </div>
 
@@ -1459,19 +1523,7 @@ onUnmounted(() => {
           Summary
         </div>
 
-        <div v-if="summaryProgress.status === 'downloading'" class="bg-base-300 rounded-lg p-4">
-          <div class="flex items-center gap-3">
-            <span class="loading loading-spinner loading-sm" />
-            <span class="text-sm">Downloading AI model... {{ summaryProgress.progress }}%</span>
-          </div>
-          <progress
-            class="progress progress-primary mt-2"
-            :value="summaryProgress.progress"
-            max="100"
-          />
-        </div>
-
-        <div v-else-if="summaryProgress.status === 'checking' || summaryProgress.status === 'summarizing'" class="bg-base-300 rounded-lg p-4">
+        <div v-if="summaryProgress.status === 'checking' || summaryProgress.status === 'summarizing'" class="bg-base-300 rounded-lg p-4">
           <div class="flex items-center gap-3">
             <span class="loading loading-spinner loading-sm" />
             <span class="text-sm">
@@ -1486,10 +1538,16 @@ onUnmounted(() => {
           />
         </div>
 
-        <div v-else-if="summaryProgress.status === 'unavailable'" class="bg-base-300 rounded-lg p-4">
+        <div v-else-if="summaryProgress.status === 'unavailable'" class="bg-base-300 rounded-lg p-4 space-y-3" role="status">
           <p class="text-sm text-warning">
-            AI Summary unavailable on this device
+            {{ summaryProgress.error || 'AI summaries are not available right now.' }}
           </p>
+          <p class="text-sm text-base-content/70">
+            Your recording and transcript are saved. You can add a summary after preparing AI.
+          </p>
+          <button v-if="aiReady" class="btn btn-primary btn-sm" @click="retrySummary">
+            Generate summary
+          </button>
         </div>
 
         <div v-else-if="recordingSummary" class="bg-base-300 rounded-lg p-4">
@@ -1514,10 +1572,304 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
-  </div>
+  </main>
 </template>
 
 <style scoped>
+.studio {
+  min-height: 100dvh;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.studio-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--color-base-300);
+}
+.ai-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--color-base-300);
+  color: color-mix(in oklch, var(--color-base-content) 72%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.ai-status-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.55;
+}
+.ai-status-dot.is-busy {
+  background: var(--color-primary);
+  opacity: 1;
+  animation: ai-status-pulse 1.8s ease-in-out infinite;
+}
+.ai-status-dot.is-ready {
+  background: var(--color-success);
+  opacity: 1;
+}
+.ai-status-dot.is-warning {
+  background: var(--color-warning);
+  opacity: 1;
+}
+.ai-status-text {
+  min-width: 0;
+}
+.ai-status-body {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.ai-status-progress {
+  height: 4px;
+  min-height: 4px;
+}
+@keyframes ai-status-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 17px;
+  font-weight: 750;
+  text-decoration: none;
+}
+.brand-caption {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  font-weight: 400;
+  color: color-mix(in oklch, var(--color-base-content) 60%, transparent);
+}
+.library-button {
+  padding-inline: 10px;
+  min-height: 40px;
+}
+.library-button svg,
+.setup-icon svg {
+  width: 19px;
+  height: 19px;
+  flex-shrink: 0;
+}
+.recording-setup {
+  display: grid;
+  gap: 16px;
+}
+.studio-intro {
+  padding: 8px 0 4px;
+}
+.studio-intro h1 {
+  font-size: 26px;
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.capture-fieldset {
+  min-width: 0;
+}
+.section-label {
+  font-size: 13px;
+  font-weight: 650;
+  margin-bottom: 9px;
+}
+.capture-options {
+  display: grid;
+  grid-template-columns: 1.25fr 0.9fr 1fr;
+  gap: 6px;
+}
+.capture-option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 14px 4px 12px;
+  border: 1px solid var(--color-base-300);
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--color-base-100);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+.capture-option svg {
+  width: 23px;
+  height: 23px;
+}
+.capture-option:hover {
+  border-color: color-mix(in oklch, var(--color-primary) 50%, transparent);
+}
+.capture-option.selected {
+  background: color-mix(in oklch, var(--color-primary) 10%, var(--color-base-100));
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+.capture-description {
+  font-size: 12px;
+  line-height: 1.5;
+  color: color-mix(in oklch, var(--color-base-content) 65%, transparent);
+  min-height: 36px;
+  margin-top: 9px;
+}
+.section-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.section-heading .section-label {
+  margin: 0;
+}
+.mic-card {
+  padding: 16px;
+  background: var(--color-base-100);
+  border: 1px solid var(--color-base-300);
+  border-radius: 16px;
+}
+.mic-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mic-card-heading h3 {
+  font-size: 14px;
+  font-weight: 650;
+}
+.setup-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--color-base-200);
+  color: var(--color-primary);
+}
+.setup-badge {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  background: var(--color-base-200);
+  border-radius: 6px;
+}
+.setup-description {
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 10px 0 14px;
+  color: color-mix(in oklch, var(--color-base-content) 70%, transparent);
+  overflow-wrap: anywhere;
+}
+.mic-card .btn {
+  min-height: 36px;
+  height: auto;
+  padding-block: 7px;
+  white-space: normal;
+}
+.recording-action {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  gap: 10px;
+  padding: 12px 0 4px;
+  background: var(--color-base-200);
+}
+.start-button {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.record-dot {
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+.action-caption {
+  text-align: center;
+  font-size: 11px;
+  color: color-mix(in oklch, var(--color-base-content) 60%, transparent);
+}
+.privacy-note {
+  font-size: 11px;
+  line-height: 1.6;
+  color: color-mix(in oklch, var(--color-base-content) 65%, transparent);
+  text-align: center;
+}
+.privacy-note summary {
+  cursor: pointer;
+  width: fit-content;
+  margin: 0 auto;
+  padding: 6px;
+}
+.privacy-note p {
+  text-align: left;
+  padding-top: 6px;
+}
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 3px;
+}
+.btn {
+  transition:
+    background-color 140ms ease,
+    transform 100ms ease;
+}
+.btn:active {
+  transform: scale(0.98);
+}
+@media (min-width: 600px) {
+  .studio {
+    max-width: 480px;
+    margin: auto;
+  }
+}
+@media (max-width: 340px) {
+  .studio {
+    padding: 14px;
+  }
+  .brand-caption {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .capture-option {
+    transition: none;
+    animation: none;
+  }
+  .ai-status-dot {
+    animation: none;
+  }
+}
+
 .summary-content ul {
   list-style: disc;
   padding-left: 1.25rem;

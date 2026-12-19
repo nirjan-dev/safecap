@@ -45,7 +45,7 @@
     "@wxt-dev/storage": "^1.2.8",
     "eslint": "^10.0.0",
     "eslint-plugin-format": "^1.4.0",
-    "happy-dom": "^20.6.1",
+    "happy-dom": "^21.0.4",
     "lefthook": "^2.1.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12",

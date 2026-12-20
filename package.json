@@ -29,7 +29,7 @@
     "daisyui": "^5.5.18",
     "dexie": "^4.3.0",
     "tailwindcss": "^4.1.18",
-    "vue": "^3.5.27"
+    "vue": "^3.5.48"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^7.4.3",
@@ -39,11 +39,11 @@
     "@types/dom-chromium-ai": "^0.0.16",
     "@vitejs/plugin-vue": "^6.0.4",
     "@vitest/coverage-v8": "^4.1.12",
-    "@vue/test-utils": "^2.4.6",
-    "@wxt-dev/auto-icons": "^1.1.1",
+    "@vue/test-utils": "^2.6.0",
+    "@wxt-dev/auto-icons": "^2.0.0",
     "@wxt-dev/module-vue": "^1.0.3",
     "@wxt-dev/storage": "^1.2.8",
-    "eslint": "^10.0.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-format": "^1.4.0",
     "happy-dom": "^21.0.4",
     "lefthook": "^2.1.1",
